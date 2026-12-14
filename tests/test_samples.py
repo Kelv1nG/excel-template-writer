@@ -18,6 +18,7 @@ SAMPLE_STEMS = (
     "cell_shift_lanes",
     "fixed_layout_fill",
     "default_cell_style",
+    "row_style_inheritance",
     "fixed_range_charts",
     "template_images",
     "template_text_shapes",
