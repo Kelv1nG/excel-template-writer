@@ -168,6 +168,60 @@ def test_normal_style_does_not_change_per_sheet_gridline_settings(tmp_path: Path
         rendered.close()
 
 
+def test_height_only_row_keeps_column_fill_with_custom_default_font(tmp_path: Path) -> None:
+    template, output = tmp_path / "template.xlsx", tmp_path / "output.xlsx"
+    workbook = Workbook()
+    font = Font(name="Arial", size=14)
+    # The template uses font index 0. The writer registers Arial alongside
+    # openpyxl's built-in font, so the rendered default uses a nonzero index.
+    workbook._fonts = IndexedList([font])
+    normal = workbook._named_styles[0]
+    normal.font = copy(font)
+    # Author the same direct formatting as the workbook default on row 3.
+    no_fill_style = copy(normal)
+    no_fill_style.name = "Row no fill"
+    no_fill_style.builtinId = None
+    workbook.add_named_style(no_fill_style)
+    sheet = workbook.active
+    sheet.sheet_view.showGridLines = True
+    sheet["A1"] = "{{ title }}"
+    sheet.column_dimensions["B"].fill = PatternFill("solid", fgColor="FFFFFFFF")
+    sheet.row_dimensions[2].height = 27
+    sheet.row_dimensions[3].height = 30
+    sheet.row_dimensions[3]._style = copy(no_fill_style.as_tuple())
+    workbook.save(template)
+    workbook.close()
+
+    render_workbook(template, output, {"title": "Report"})
+
+    for path in (template, output):
+        xml = _sheet_xml(path)
+        height_only = xml.find(".//s:row[@r='2']", NS)
+        assert height_only is not None
+        assert height_only.attrib == {"r": "2", "ht": "27", "customHeight": "1"}
+        no_fill = xml.find(".//s:row[@r='3']", NS)
+        assert no_fill is not None and no_fill.get("customFormat") == "1"
+        assert no_fill.get("s") is not None
+        assert xml.find(".//s:c[@r='B2']", NS) is None
+        assert xml.find(".//s:c[@r='B3']", NS) is None
+
+    rendered = load_workbook(output)
+    try:
+        sheet = rendered.active
+        assert sheet["A1"].value == "Report"
+        assert rendered._cell_styles[0].fontId > 0
+        assert _default_cell(rendered).font.name == "Arial"
+        assert sheet.sheet_view.showGridLines is True
+        assert sheet.column_dimensions["B"].fill.patternType == "solid"
+        assert sheet.column_dimensions["B"].fill.fgColor.rgb == "FFFFFFFF"
+        assert sheet.row_dimensions[2].height == 27
+        assert sheet.row_dimensions[3].height == 30
+        assert sheet.row_dimensions[3].font.name == "Arial"
+        assert sheet.row_dimensions[3].fill.patternType is None
+    finally:
+        rendered.close()
+
+
 def test_preserves_named_normal_when_builtin_id_is_absent(tmp_path: Path) -> None:
     template, output = tmp_path / "template.xlsx", tmp_path / "output.xlsx"
     workbook = Workbook()

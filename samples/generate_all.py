@@ -14,6 +14,7 @@ from samples import (
     missing_output_policies,
     regions,
     repeated_blocks,
+    row_style_inheritance,
     scalar_values,
     template_images,
     template_text_shapes,
@@ -49,6 +50,7 @@ def main() -> None:
         ),
         _run_sample(repeated_blocks.build_template, repeated_blocks.render_sample),
         _run_sample(default_cell_style.build_template, default_cell_style.render_sample),
+        _run_sample(row_style_inheritance.build_template, row_style_inheritance.render_sample),
         _run_sample(
             conditions_and_nesting.build_template,
             conditions_and_nesting.render_sample,

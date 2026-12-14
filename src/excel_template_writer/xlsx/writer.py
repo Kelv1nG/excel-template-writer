@@ -61,18 +61,23 @@ ElementTree.register_namespace("r", _OFFICE_RELATIONSHIP_NAMESPACE)
 
 
 def _preserve_explicit_zero_style(destination: Cell | RowDimension | ColumnDimension) -> None:
-    """Keep explicit baseline formatting distinct from a customized default XF.
+    """Keep explicit formatting that openpyxl would omit during serialization.
 
-    Openpyxl omits cell styles whose component IDs are all zero, even if that
-    means losing a no-fill override of the workbook default. A hidden equivalent
-    base style supplies a nonzero XF identity without altering direct formatting.
+    An all-zero style can override a customized workbook default. An authored row
+    style can also match the default XF and still override a column style. A hidden
+    base style gives those overrides a nonzero identity without changing their components.
 
     Args:
         destination: Output cell or dimension with fully applied direct formatting.
     """
 
     workbook = destination.parent.parent
-    if destination.has_style or destination._style == workbook._cell_styles[0]:
+    style = destination._style
+    assert style is not None
+    if style == workbook._cell_styles[0]:
+        if not isinstance(destination, RowDimension):
+            return
+    elif destination.has_style:
         return
     name = "_ExplicitBaseline"
     if name not in workbook.style_names:
@@ -81,7 +86,7 @@ def _preserve_explicit_zero_style(destination: Cell | RowDimension | ColumnDimen
         baseline.builtinId = None
         baseline.hidden = True
         workbook.add_named_style(baseline)
-    destination._style = copy(workbook._named_styles[name].as_tuple())
+    style.xfId = workbook._named_styles[name].as_tuple().xfId
 
 
 def _apply_normal_style(workbook: Workbook, source: NormalStylePresentation) -> None:
@@ -121,22 +126,29 @@ class _PreservedImage(Image):
         return self._payload
 
 
+class _OutputRowDimension(RowDimension):
+    @property
+    def style_id(self) -> int:
+        """Omit the style index for a row with no authored format."""
+
+        # Openpyxl's lookup creates an all-zero style, which is a separate XF
+        # when the workbook default has custom components.
+        if self._style is None:
+            return 0
+        return super().style_id
+
+
 def _apply_dimension_style(
     destination: RowDimension | ColumnDimension,
     source: DimensionPresentation,
 ) -> None:
-    """Copy formatting shared by row and column dimensions.
+    """Copy explicitly authored formatting shared by row and column dimensions.
 
     Args:
         destination: Mutable openpyxl dimension receiving formatting.
         source: Detached source dimension presentation.
     """
 
-    if not source.has_explicit_style:
-        # Dimension serialization asks for style_id even without formatting.
-        # Seed the actual default so width/height alone cannot create overrides.
-        destination._style = copy(destination.parent.parent._cell_styles[0])
-        return
     destination.font = copy(source.font)
     destination.fill = copy(source.fill)
     destination.border = copy(source.border)
@@ -160,7 +172,8 @@ def _apply_row(destination: RowDimension, source: RowPresentation) -> None:
     destination.collapsed = source.collapsed
     destination.thickTop = source.thick_top
     destination.thickBot = source.thick_bottom
-    _apply_dimension_style(destination, source)
+    if source.has_explicit_style:
+        _apply_dimension_style(destination, source)
 
 
 def _apply_column(destination: ColumnDimension, source: ColumnPresentation) -> None:
@@ -176,7 +189,12 @@ def _apply_column(destination: ColumnDimension, source: ColumnPresentation) -> N
     destination.outlineLevel = source.outline_level
     destination.collapsed = source.collapsed
     destination.bestFit = source.best_fit
-    _apply_dimension_style(destination, source)
+    if source.has_explicit_style:
+        _apply_dimension_style(destination, source)
+    else:
+        # Column serialization asks for style_id even without formatting. Seed
+        # the default XF so an unstyled column resolves to the omitted index 0.
+        destination._style = copy(destination.parent.parent._cell_styles[0])
 
 
 def _apply_cell(
@@ -685,7 +703,9 @@ def _write_sheet(
             continue
         presentation = source.rows.get(planned_row.source_row)
         if presentation is not None:
-            _apply_row(destination.row_dimensions[planned_row.destination_row], presentation)
+            row = _OutputRowDimension(destination, index=planned_row.destination_row)
+            _apply_row(row, presentation)
+            destination.row_dimensions[planned_row.destination_row] = row
 
     for planned_cell in plan.cells:
         if planned_cell.source_coordinate in source.synthetic_drawing_anchor_cells:
