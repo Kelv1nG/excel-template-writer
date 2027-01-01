@@ -327,13 +327,13 @@ def _worksheet_drawing_target(path: Path, sheet_index: int) -> str:
 
 
 def build_template(path: Path = TEMPLATE_PATH) -> Path:
-    """Build whole-row and cell-lane templates with editable text shapes.
+    """Build row, cell-lane, and static sheet examples with editable text shapes.
 
     Args:
         path: Destination for the generated template workbook.
 
     Returns:
-        Verified template path containing two shape drawing parts.
+        Verified template path containing three shape drawing parts.
     """
 
     workbook = Workbook()
@@ -350,6 +350,26 @@ def build_template(path: Path = TEMPLATE_PATH) -> Path:
         shift="cells",
         description="The A16 arrow moves to A27; the E16 box remains outside the A:C lane.",
     )
+    notes = workbook.create_sheet("Report notes")
+    prepare_sheet(
+        notes,
+        "Report notes",
+        "The tables on the first two sheets expand. The editable text box below stays in place.",
+        widths=(5, 22, 20, 20, 20, 5),
+    )
+    notes["B4"] = "Reporting basis"
+    paint(notes, "B4:E4", fill=BLUE, bold=True, font_color=WHITE)
+    box = _shape_anchor(
+        row=5,
+        column=1,
+        identifier=7,
+        text="All amounts are in US dollars and exclude tax.",
+        preset="rect",
+        fill_color="D9EAF7",
+    )
+    # Excel can refer to a prefix solely in a compatibility attribute value.
+    box.set("xmlns:a14", "http://schemas.microsoft.com/office/drawing/2010/main")
+    box.set("{http://schemas.openxmlformats.org/markup-compatibility/2006}Ignorable", "a14")
     saved = atomic_save(workbook, path)
     workbook.close()
     return _inject_shape_drawings(
@@ -391,6 +411,7 @@ def build_template(path: Path = TEMPLATE_PATH) -> Path:
                     fill_color="D9EAF7",
                 ),
             ),
+            (box,),
         ),
     )
 
@@ -425,6 +446,7 @@ def render_sample(
     )
     workbook = load_workbook(output_path, read_only=True, data_only=False)
     try:
+        assert workbook["Report notes"]["B4"].value == "Reporting basis"
         for sheet_name in ("Row shift", "Cell lane"):
             sheet = workbook[sheet_name]
             assert [sheet[f"A{row}"].value for row in range(5, 17)] == [
@@ -461,6 +483,13 @@ def render_sample(
     ]
     assert _worksheet_drawing_target(output_path, 1) == "xl/drawings/drawing1.xml"
     assert _worksheet_drawing_target(output_path, 2) == "xl/drawings/drawing2.xml"
+    with ZipFile(template_path) as source, ZipFile(output_path) as rendered:
+        assert source.read(_worksheet_drawing_target(template_path, 3)) == rendered.read(
+            _worksheet_drawing_target(output_path, 3)
+        )
+    assert _drawing_state(output_path, "drawing3.xml") == [
+        (5, 1, "rect", "All amounts are in US dollars and exclude tax.")
+    ]
     assert_no_template_tags(output_path)
     return output_path
 

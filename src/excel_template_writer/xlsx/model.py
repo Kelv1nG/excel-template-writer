@@ -85,7 +85,6 @@ class ImageSnapshot:
 
 @dataclass(frozen=True)
 class TextShapeSnapshot:
-    anchor_xml: bytes
     anchor_coordinates: tuple[Coordinate, ...]
     has_supported_content: bool
     has_supported_anchor: bool
@@ -135,6 +134,7 @@ class SheetSnapshot:
     has_data_validations: bool
     has_tables: bool
     drawings: tuple[DrawingSnapshot, ...]
+    text_drawing_xml: bytes | None
     synthetic_drawing_anchor_cells: frozenset[Coordinate]
     has_unsupported_drawings: bool
 

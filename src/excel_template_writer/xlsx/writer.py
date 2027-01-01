@@ -8,6 +8,7 @@ import tempfile
 from copy import copy, deepcopy
 from pathlib import Path
 from typing import Any
+from xml.dom import minidom
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
@@ -344,44 +345,79 @@ def _generated_relationship_ids(source: SheetSnapshot) -> dict[int, str]:
 
 
 def _apply_text_shape_anchor(
-    source: TextShapeSnapshot,
+    anchor: minidom.Element,
     planned_coordinates: tuple[Coordinate, ...],
-) -> ElementTree.Element:
-    """Deserialize one preserved shape and apply its prevalidated translation.
+) -> None:
+    """Translate only the cell markers of an already validated text shape.
 
     Args:
-        source: Shape snapshot containing its source anchor XML.
-        planned_coordinates: Destination cell markers from the completed feature plan.
-
-    Returns:
-        Mutable translated DrawingML anchor ready for package serialization.
-
-    Raises:
-        RuntimeError: If the snapshot and validated feature plan disagree.
+        anchor: Original one-cell or two-cell anchor to update in place.
+        planned_coordinates: Validated destinations in marker order.
     """
 
-    anchor = ElementTree.fromstring(source.anchor_xml)
-    if anchor.tag == _qualified_name(_DRAWING_NAMESPACE, "absoluteAnchor"):
-        marker_names: tuple[str, ...] = ()
-    elif anchor.tag == _qualified_name(_DRAWING_NAMESPACE, "oneCellAnchor"):
-        marker_names = ("from",)
-    elif anchor.tag == _qualified_name(_DRAWING_NAMESPACE, "twoCellAnchor"):
-        marker_names = ("from", "to")
-    else:
-        raise RuntimeError("unsupported text-shape anchor reached the workbook writer")
-    if len(marker_names) != len(planned_coordinates):
-        raise RuntimeError("text-shape marker count does not match its feature plan")
+    document = anchor.ownerDocument
+    assert document is not None
+    marker_names = ("from", "to") if anchor.localName == "twoCellAnchor" else ("from",)
     for marker_name, coordinate in zip(marker_names, planned_coordinates, strict=True):
-        marker = anchor.find(_qualified_name(_DRAWING_NAMESPACE, marker_name))
-        if marker is None:
-            raise RuntimeError("text-shape anchor marker is missing")
-        row = marker.find(_qualified_name(_DRAWING_NAMESPACE, "row"))
-        column = marker.find(_qualified_name(_DRAWING_NAMESPACE, "col"))
-        if row is None or column is None:
-            raise RuntimeError("text-shape anchor marker coordinates are missing")
-        row.text = str(coordinate.row - 1)
-        column.text = str(coordinate.column - 1)
-    return anchor
+        marker = anchor.getElementsByTagNameNS(_DRAWING_NAMESPACE, marker_name)[0]
+        for name, value in (("row", coordinate.row), ("col", coordinate.column)):
+            element = marker.getElementsByTagNameNS(_DRAWING_NAMESPACE, name)[0]
+            while element.firstChild is not None:
+                element.removeChild(element.firstChild)
+            element.appendChild(document.createTextNode(str(value - 1)))
+
+
+def _serialize_text_drawing(
+    source_xml: bytes,
+    sheet: SheetSnapshot,
+    plan: SheetFeaturePlan,
+    generated: dict[int, ElementTree.Element],
+) -> bytes:
+    """Preserve the source namespace context, including prefixes used only in attribute values.
+
+    An unchanged text-only part has no package dependencies. Mixed drawings must use
+    the output workbook's generated chart and image relationships in source order.
+
+    Args:
+        source_xml: Complete original worksheet drawing part.
+        sheet: Worksheet snapshot with drawings in source order.
+        plan: Validated anchor destinations for this worksheet.
+        generated: Output chart and image anchors indexed by source position.
+
+    Returns:
+        Original bytes for a stationary text-only drawing, or updated drawing XML.
+    """
+
+    if not generated and all(
+        drawing.anchor_coordinates == planned.anchor_coordinates
+        for drawing, planned in zip(sheet.drawings, plan.drawings, strict=True)
+    ):
+        return source_xml
+
+    with minidom.parseString(source_xml) as document:
+        root = document.documentElement
+        assert root is not None
+        anchors = [node for node in root.childNodes if isinstance(node, minidom.Element)]
+        for index, (anchor, drawing, planned) in enumerate(
+            zip(anchors, sheet.drawings, plan.drawings, strict=True)
+        ):
+            if isinstance(drawing, TextShapeSnapshot):
+                if drawing.anchor_coordinates != planned.anchor_coordinates:
+                    _apply_text_shape_anchor(anchor, planned.anchor_coordinates)
+            else:
+                # Serialize the detached generated anchor with its own namespace declarations.
+                with minidom.parseString(ElementTree.tostring(generated[index])) as replacement:
+                    assert replacement.documentElement is not None
+                    root.replaceChild(
+                        document.importNode(replacement.documentElement, True), anchor
+                    )
+        if generated:
+            # IDs assigned by openpyxl may overlap the authored text shape IDs.
+            for identifier, properties in enumerate(
+                root.getElementsByTagNameNS(_DRAWING_NAMESPACE, "cNvPr"), start=1
+            ):
+                properties.setAttribute("id", str(identifier))
+        return document.toxml(encoding="utf-8")
 
 
 def _renumber_drawing_objects(root: ElementTree.Element) -> None:
@@ -607,27 +643,18 @@ def _restore_drawing_order(
                         "serialized worksheet drawings do not match their feature plan"
                     )
 
-                ordered_anchors: list[ElementTree.Element] = []
-                for index, (drawing, planned_drawing) in enumerate(
-                    zip(sheet.drawings, feature_plan.drawings, strict=True)
-                ):
-                    if isinstance(drawing, TextShapeSnapshot):
-                        ordered_anchors.append(
-                            _apply_text_shape_anchor(
-                                drawing,
-                                planned_drawing.anchor_coordinates,
-                            )
-                        )
-                    else:
-                        ordered_anchors.append(
-                            anchors_by_relationship[generated_relationship_ids[index]]
-                        )
-                drawing_root[:] = ordered_anchors
-                _renumber_drawing_objects(drawing_root)
-                serialized_drawing = ElementTree.tostring(
-                    drawing_root,
-                    encoding="utf-8",
-                )
+                generated = {
+                    index: anchors_by_relationship[relationship_id]
+                    for index, relationship_id in generated_relationship_ids.items()
+                }
+                if sheet.text_drawing_xml is not None:
+                    serialized_drawing = _serialize_text_drawing(
+                        sheet.text_drawing_xml, sheet, feature_plan, generated
+                    )
+                else:
+                    drawing_root[:] = list(generated.values())
+                    _renumber_drawing_objects(drawing_root)
+                    serialized_drawing = ElementTree.tostring(drawing_root, encoding="utf-8")
                 if drawing_part in archive_names:
                     modified_parts[drawing_part] = serialized_drawing
                 else:
