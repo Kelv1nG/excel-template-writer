@@ -55,6 +55,8 @@ _IMAGE_RELATIONSHIP = "http://schemas.openxmlformats.org/officeDocument/2006/rel
 _OFFICE_RELATIONSHIP_NAMESPACE = (
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 )
+_VML_RELATIONSHIP = f"{_OFFICE_RELATIONSHIP_NAMESPACE}/vmlDrawing"
+_COMMENTS_RELATIONSHIP = f"{_OFFICE_RELATIONSHIP_NAMESPACE}/comments"
 _PACKAGE_RELATIONSHIP_NAMESPACE = "http://schemas.openxmlformats.org/package/2006/relationships"
 _SUPPORTED_CHART_TYPES = (AreaChart, BarChart, LineChart, PieChart, ScatterChart)
 _SUPPORTED_ANCHOR_TYPES = (AbsoluteAnchor, OneCellAnchor, TwoCellAnchor)
@@ -79,6 +81,7 @@ class _PackageRelationship:
 class _DrawingPartProfile:
     drawings: tuple[DrawingSnapshot, ...]
     has_unsupported_objects: bool
+    text_drawing_xml: bytes | None = None
 
 
 def _has_supported_image_media(image_format: str, data: bytes) -> bool:
@@ -351,6 +354,33 @@ def _read_chart_part(
     )
 
 
+def _only_note_shapes(data: bytes) -> bool:
+    """Allow VML used for cell comments, but reject other legacy drawing objects.
+
+    Args:
+        data: Original VML part from the workbook archive.
+
+    Returns:
+        Whether the part contains only cell notes and their supporting metadata.
+    """
+
+    try:
+        root = ElementTree.fromstring(data)
+    except ElementTree.ParseError:
+        return False
+    vml = "{urn:schemas-microsoft-com:vml}"
+    client = "{urn:schemas-microsoft-com:office:excel}ClientData"
+    metadata = {f"{vml}shapetype", "{urn:schemas-microsoft-com:office:office}shapelayout"}
+    has_note = False
+    for child in root:
+        if child.tag in metadata:
+            continue
+        if child.tag != f"{vml}shape" or child.find(f"{client}[@ObjectType='Note']") is None:
+            return False
+        has_note = True
+    return has_note
+
+
 def _drawing_profiles(path: Path) -> dict[str, _DrawingPartProfile]:
     """Inspect and snapshot ordered supported worksheet drawings.
 
@@ -364,13 +394,17 @@ def _drawing_profiles(path: Path) -> dict[str, _DrawingPartProfile]:
     profiles: dict[str, _DrawingPartProfile] = {}
     with ZipFile(path) as archive:
         archive_names = frozenset(archive.namelist())
+        for name in archive_names:
+            if name.lower().endswith(".vml"):
+                profiles[name] = _DrawingPartProfile((), not _only_note_shapes(archive.read(name)))
         drawing_names = (
             name
             for name in archive_names
             if name.startswith("xl/drawings/drawing") and name.endswith(".xml")
         )
         for name in drawing_names:
-            root = ElementTree.fromstring(archive.read(name))
+            drawing_xml = archive.read(name)
+            root = ElementTree.fromstring(drawing_xml)
             relationships = _drawing_relationships(archive, name)
             drawings: list[DrawingSnapshot] = []
             used_relationship_ids: set[str] = set()
@@ -409,10 +443,6 @@ def _drawing_profiles(path: Path) -> dict[str, _DrawingPartProfile]:
                     )
                     drawings.append(
                         TextShapeSnapshot(
-                            anchor_xml=ElementTree.tostring(
-                                anchor_element,
-                                encoding="utf-8",
-                            ),
                             anchor_coordinates=anchor_coordinates,
                             has_supported_content=_has_supported_text_shape_content(drawing_object),
                             has_supported_anchor=has_supported_anchor,
@@ -497,14 +527,17 @@ def _drawing_profiles(path: Path) -> dict[str, _DrawingPartProfile]:
                 has_unsupported = True
             if set(relationships) != used_relationship_ids:
                 has_unsupported = True
-            profiles[name] = _DrawingPartProfile(tuple(drawings), has_unsupported)
+            has_text = any(isinstance(drawing, TextShapeSnapshot) for drawing in drawings)
+            profiles[name] = _DrawingPartProfile(
+                tuple(drawings), has_unsupported, drawing_xml if has_text else None
+            )
     return profiles
 
 
 def _sheet_drawing_state(
     sheet: Worksheet,
     profiles: dict[str, _DrawingPartProfile],
-) -> tuple[tuple[DrawingSnapshot, ...], bool]:
+) -> _DrawingPartProfile:
     """Collect one worksheet's ordered drawings and unsupported state.
 
     Args:
@@ -515,22 +548,36 @@ def _sheet_drawing_state(
         Ordered supported drawings and whether any drawing content is unsupported.
     """
 
-    drawings: list[DrawingSnapshot] = []
+    drawing: _DrawingPartProfile | None = None
     has_unsupported = False
     for relationship in sheet._rels:
         if relationship.Type == _IMAGE_RELATIONSHIP:
             has_unsupported = True
             continue
+        if relationship.Type == _VML_RELATIONSHIP:
+            legacy = profiles.get(relationship.Target.lstrip("/"))
+            if (
+                legacy is None
+                or legacy.has_unsupported_objects
+                or not any(rel.Type == _COMMENTS_RELATIONSHIP for rel in sheet._rels)
+            ):
+                has_unsupported = True
+            continue
         if relationship.Type != _DRAWING_RELATIONSHIP:
             continue
         target = relationship.Target.lstrip("/")
         profile = profiles.get(target)
-        if profile is None:
+        if profile is None or not profile.drawings or drawing is not None:
             has_unsupported = True
             continue
-        drawings.extend(profile.drawings)
-        has_unsupported = has_unsupported or profile.has_unsupported_objects
-    return tuple(drawings), has_unsupported
+        drawing = profile
+    if drawing is None:
+        return _DrawingPartProfile((), has_unsupported)
+    return _DrawingPartProfile(
+        drawing.drawings,
+        has_unsupported or drawing.has_unsupported_objects,
+        drawing.text_drawing_xml,
+    )
 
 
 def _dimension_presentation(dimension: Any) -> DimensionPresentation:
@@ -752,7 +799,8 @@ def _read_sheet(
         Immutable adapter-owned worksheet state.
     """
 
-    drawings, has_unsupported_drawings = _sheet_drawing_state(sheet, drawing_profiles)
+    profile = _sheet_drawing_state(sheet, drawing_profiles)
+    drawings = profile.drawings
     drawing_anchor_coordinates = {
         coordinate for drawing in drawings for coordinate in drawing.anchor_coordinates
     }
@@ -836,8 +884,9 @@ def _read_sheet(
         has_data_validations=bool(sheet.data_validations.count),
         has_tables=bool(sheet.tables),
         drawings=drawings,
+        text_drawing_xml=profile.text_drawing_xml,
         synthetic_drawing_anchor_cells=frozenset(synthetic_drawing_anchor_cells),
-        has_unsupported_drawings=has_unsupported_drawings,
+        has_unsupported_drawings=profile.has_unsupported_objects,
     )
 
 

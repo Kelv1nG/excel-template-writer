@@ -103,6 +103,8 @@ _OFFICE_RELATIONSHIP_NAMESPACE = (
 )
 _PACKAGE_RELATIONSHIP_NAMESPACE = "http://schemas.openxmlformats.org/package/2006/relationships"
 _CONTENT_TYPES_NAMESPACE = "http://schemas.openxmlformats.org/package/2006/content-types"
+_MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+_A14 = "http://schemas.microsoft.com/office/drawing/2010/main"
 _DRAWING_RELATIONSHIP = (
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing"
 )
@@ -249,7 +251,9 @@ def _shape_anchor(
     return anchor
 
 
-def _inject_text_shapes(path: Path, anchors: tuple[ElementTree.Element, ...]) -> None:
+def _inject_text_shapes(
+    path: Path, anchors: tuple[ElementTree.Element, ...], *, sheet_index: int = 1
+) -> None:
     temporary_path = path.with_name(f"{path.stem}-with-shapes.xlsx")
     with ZipFile(path, "r") as source, ZipFile(temporary_path, "w") as destination:
         source_names = frozenset(source.namelist())
@@ -265,7 +269,7 @@ def _inject_text_shapes(path: Path, anchors: tuple[ElementTree.Element, ...]) ->
             drawing_root.extend(anchors)
             additions[drawing_part] = ElementTree.tostring(drawing_root, encoding="utf-8")
 
-            relationships_part = "xl/worksheets/_rels/sheet1.xml.rels"
+            relationships_part = f"xl/worksheets/_rels/sheet{sheet_index}.xml.rels"
             if relationships_part in source_names:
                 relationships_root = ElementTree.fromstring(source.read(relationships_part))
             else:
@@ -291,7 +295,7 @@ def _inject_text_shapes(path: Path, anchors: tuple[ElementTree.Element, ...]) ->
             else:
                 additions[relationships_part] = relationship_xml
 
-            worksheet_part = "xl/worksheets/sheet1.xml"
+            worksheet_part = f"xl/worksheets/sheet{sheet_index}.xml"
             worksheet_root = ElementTree.fromstring(source.read(worksheet_part))
             ElementTree.SubElement(
                 worksheet_root,
@@ -434,6 +438,10 @@ def _set_drawing_order(path: Path, order: tuple[str, ...]) -> None:
                         next(anchor for anchor in anchors if _drawing_kind(anchor) == kind)
                     )
                 root[:] = selected
+                if "text shape" in order:
+                    # The text shape inherits this declaration from the drawing root.
+                    root.set("xmlns:a14", _A14)
+                    selected[order.index("text shape")].set(_qn(_MC, "Ignorable"), "a14")
                 data = ElementTree.tostring(root, encoding="utf-8")
             destination.writestr(member, data)
     temporary_path.replace(path)
@@ -1785,6 +1793,71 @@ def test_preserves_embedded_jpeg_bytes(tmp_path: Path) -> None:
         assert "xl/media/image1.jpeg" in archive.namelist()
 
 
+def test_preserves_static_sheet3_drawing_when_sheet1_expands(tmp_path: Path) -> None:
+    template = tmp_path / "template.xlsx"
+    output = tmp_path / "output.xlsx"
+    workbook = Workbook()
+    workbook.active["A1"] = "{% for item in items %}{{ item }}"
+    workbook.active["B1"] = "{% endfor %}"
+    workbook.create_sheet("Sheet2")
+    notes = workbook.create_sheet("Sheet3")
+    notes["A1"] = "Report notes"
+    notes["A1"].hyperlink = "https://example.org/notes"
+    _save(workbook, template)
+    workbook.close()
+    anchor = _shape_anchor(row=4, column=1, to_row=9, to_column=6)
+    anchor.set("xmlns:a14", _A14)
+    anchor.set(_qn(_MC, "Ignorable"), "a14")
+    _inject_text_shapes(template, (anchor,), sheet_index=3)
+
+    render_workbook(template, output, {"items": ["one", "two"]})
+
+    with ZipFile(template) as source, ZipFile(output) as rendered:
+        original = source.read(_worksheet_drawing_target(template, 3))
+        assert rendered.read(_worksheet_drawing_target(output, 3)) == original
+    reopened = load_workbook(output)
+    try:
+        assert reopened.active["A2"].value == "two"
+        assert reopened["Sheet3"]["A1"].value == "Report notes"
+        assert reopened["Sheet3"]["A1"].hyperlink.target == "https://example.org/notes"
+    finally:
+        reopened.close()
+
+
+def test_rejects_legacy_textbox_even_when_vml_also_contains_a_note(tmp_path: Path) -> None:
+    base = tmp_path / "note.xlsx"
+    template = tmp_path / "legacy-shape.xlsx"
+    output = tmp_path / "output.xlsx"
+    workbook = Workbook()
+    workbook.active.title = "Notes"
+    workbook.active["A1"].comment = Comment("Reviewer note", "Author")
+    _save(workbook, base)
+    workbook.close()
+    with ZipFile(base) as source, ZipFile(template, "w") as destination:
+        for part in source.namelist():
+            data = source.read(part)
+            if part.endswith(".vml"):
+                root = ElementTree.fromstring(data)
+                shape = ElementTree.SubElement(root, "{urn:schemas-microsoft-com:vml}shape")
+                ElementTree.SubElement(
+                    shape, "{urn:schemas-microsoft-com:vml}textbox"
+                ).text = "Important"
+                ElementTree.SubElement(
+                    shape,
+                    "{urn:schemas-microsoft-com:office:excel}ClientData",
+                    ObjectType="Textbox",
+                )
+                data = ElementTree.tostring(root)
+            destination.writestr(part, data)
+
+    with pytest.raises(TemplateCompilationError) as caught:
+        render_workbook(template, output, {})
+
+    assert caught.value.diagnostics[0].code == DiagnosticCode.DRAWING_REQUIRES_UNSUPPORTED_TRANSFORM
+    assert str(caught.value.diagnostics[0].location) == "Notes!A1"
+    assert not output.exists()
+
+
 def test_preserves_static_text_shape_and_moves_it_with_row_expansion(
     tmp_path: Path,
 ) -> None:
@@ -1796,12 +1869,18 @@ def test_preserves_static_text_shape_and_moves_it_with_row_expansion(
     sheet["B1"] = "{% endfor %}"
     _save(workbook, template_path)
     workbook.close()
-    _inject_text_shapes(template_path, (_shape_anchor(row=2, column=3),))
+    shape = _shape_anchor(row=2, column=3)
+    shape.set("xmlns:a14", _A14)
+    shape.set(_qn(_MC, "Ignorable"), "a14")
+    _inject_text_shapes(template_path, (shape,))
     template_anchor = _drawing_anchors(template_path)[0]
 
     render_workbook(template_path, output_path, {"items": ["A", "B"]})
 
     output_anchor = _drawing_anchors(output_path)[0]
+    with ZipFile(output_path) as archive:
+        assert f'xmlns:a14="{_A14}"'.encode() in archive.read("xl/drawings/drawing1.xml")
+    assert output_anchor.get(_qn(_MC, "Ignorable")) == "a14"
     assert _drawing_kind(output_anchor) == "text shape"
     assert _anchor_marker(template_anchor) == (2, 3)
     assert _anchor_marker(output_anchor) == (3, 3)
@@ -1955,6 +2034,12 @@ def test_preserves_mixed_shape_image_chart_stacking_order(tmp_path: Path) -> Non
         for properties in anchor.iter(_qn(_DRAWING_NAMESPACE, "cNvPr"))
     ]
     assert identifiers == [1, 2, 3]
+    with ZipFile(output_path) as archive:
+        assert f'xmlns:a14="{_A14}"'.encode() in archive.read(
+            _worksheet_drawing_target(output_path)
+        )
+    assert _drawing_anchors(output_path)[1].get(_qn(_MC, "Ignorable")) == "a14"
+    assert _shape_text(_drawing_anchors(output_path)[1]) == "Static {{ customer.name }}"
     assert _media_payloads(output_path) == _media_payloads(template_path)
 
 

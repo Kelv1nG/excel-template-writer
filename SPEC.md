@@ -892,6 +892,12 @@ its authored rich-text runs, paragraphs, fills, outlines, geometry, rotation, ma
 autofit or overflow settings, locks, print flags, name, description, and other inline DrawingML
 state rather than converting it to cells or an image.
 
+When a worksheet drawing part contains only supported, relationship-free text shapes and
+every anchor stays in place, the adapter preserves the original drawing XML byte for byte.
+This applies independently to each sheet, even when another sheet expands. Translated shapes
+and shapes sharing a drawing with charts or pictures retain their in-scope XML namespace
+declarations, including prefixes referenced by markup compatibility attributes.
+
 Shape text is opaque template content in this profile. Text such as `{{ customer.name }}` or
 `{% for item in items %}` inside a shape is preserved literally and is not lexed, evaluated, or
 used to define a block. Rendering never changes the text or measures it, and it does not resize a
@@ -912,6 +918,7 @@ normal text body. Grouped shapes, connectors, WordArt or text-warp shapes, dynam
 cell-linked text, macros, shape hyperlinks, image-filled shapes, linked or external content,
 SmartArt, form controls, OLE objects, and legacy VML drawings are outside this profile and cause
 explicit rejection rather than partial preservation.
+Legacy VML used solely for ordinary cell notes remains subject to the cell comment policy.
 
 ### 13.8 Worksheet view and zoom
 

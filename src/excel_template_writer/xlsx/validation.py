@@ -165,7 +165,7 @@ def plan_sheet_features(
         diagnostics.append(
             Diagnostic(
                 DiagnosticCode.DRAWING_REQUIRES_UNSUPPORTED_TRANSFORM,
-                "linked images, grouped shapes, and unsupported drawing objects "
+                "linked images, grouped shapes, legacy VML drawings, and unsupported objects "
                 "cannot be preserved",
                 _location(sheet),
             )

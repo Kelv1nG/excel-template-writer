@@ -685,6 +685,10 @@ rounded rectangles, arrows, and callouts. Their rich text, paragraphs, fill, out
 geometry, rotation, margins, wrapping, autofit or overflow settings, name, and description remain
 authoritative.
 
+When a sheet contains only supported text shapes in its drawing and their anchors stay fixed,
+the writer copies the original drawing XML unchanged. For example, expanding a table on the
+first sheet leaves the text boxes on a static notes sheet intact.
+
 Shape text is not template syntax in this release. For example, `{{ customer.name }}` written
 inside a text box remains those literal characters in the rendered workbook. The renderer does not
 measure the text or resize the shape.
